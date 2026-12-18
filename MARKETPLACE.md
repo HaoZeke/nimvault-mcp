@@ -22,7 +22,7 @@ Add to `.grok-plugin/marketplace.json` → `plugins` array (pin **full** SHA):
   "source": {
     "source": "url",
     "url": "https://github.com/HaoZeke/nimvault-mcp.git",
-    "sha": "c3d1a7eef95674865944a01bd7aa386c58449a63"
+    "sha": "4e2e4e558c08f32e4f73d0961fbe6fdaf4421197"
   },
   "homepage": "https://github.com/HaoZeke/nimvault-mcp",
   "keywords": ["nimvault", "nimvault mcp", "opaque-blob", "gpg vault"],
