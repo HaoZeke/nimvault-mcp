@@ -2,7 +2,7 @@
 directory = "docs/newsfragments"
 filename = "CHANGELOG.md"
 name = "nimvault-mcp"
-version = "0.3.7"
+version = "0.3.8"
 
 [[tool.towncrier.type]]
 directory = "security"

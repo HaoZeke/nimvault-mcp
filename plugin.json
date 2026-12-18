@@ -1,6 +1,6 @@
 {
   "name": "nimvault",
-  "version": "0.3.7",
+  "version": "0.3.8",
   "description": "GPG opaque-blob vault (nimvault): status/who/check/doctor return JSON; gated add/seal/rotate/unseal. Local CLI — no cloud. Pass repo_path to the git root that owns .vault/.",
   "author": {
     "name": "Rohit Goswami",

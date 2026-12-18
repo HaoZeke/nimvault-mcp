@@ -1,5 +1,5 @@
 # Changelog
-## Unreleased
+## 0.3.8
 
 - status, who, check, and doctor return JSON
 - rotate takes an explicit rekey flag; add, seal, and rotate results omit file bodies
