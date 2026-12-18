@@ -1,0 +1,5 @@
+# This crate is the MCP server for nimvault, so its own name and env vars
+# appear throughout its source, tests, and documentation.
+allow = [
+    "nimvault",
+]

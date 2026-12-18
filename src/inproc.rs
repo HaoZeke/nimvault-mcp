@@ -3,10 +3,11 @@
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{mpsc, OnceLock};
 
 use libloading::Library;
 
+type NimMainFn = unsafe extern "C" fn();
 type NvFreeFn = unsafe extern "C" fn(*mut c_void);
 type NvLastErrorFn = unsafe extern "C" fn() -> *const c_char;
 type NvVersionFn = unsafe extern "C" fn() -> *const c_char;
@@ -40,7 +41,18 @@ struct LibApi {
     rotate: Option<NvRotate>,
 }
 
-static API: OnceLock<Option<&'static LibApi>> = OnceLock::new();
+struct WorkerReq {
+    args: Vec<String>,
+    workdir: PathBuf,
+    reply: mpsc::SyncSender<Option<(bool, String, String)>>,
+}
+
+struct WorkerHandle {
+    version: Option<String>,
+    tx: mpsc::Sender<WorkerReq>,
+}
+
+static WORKER: OnceLock<Option<WorkerHandle>> = OnceLock::new();
 
 fn candidates() -> Vec<PathBuf> {
     let mut v = Vec::new();
@@ -62,86 +74,115 @@ fn candidates() -> Vec<PathBuf> {
     v
 }
 
-fn load() -> Option<&'static LibApi> {
-    *API.get_or_init(|| {
-        for path in candidates() {
-            if !path.is_file() {
-                continue;
-            }
-            let lib = match unsafe { Library::new(&path) } {
-                Ok(l) => l,
-                Err(_) => continue,
-            };
-            unsafe {
-                let Ok(free) = lib.get::<NvFreeFn>(b"nv_free\0") else {
-                    continue;
-                };
-                let Ok(last_error) = lib.get::<NvLastErrorFn>(b"nv_last_error\0") else {
-                    continue;
-                };
-                let Ok(version) = lib.get::<NvVersionFn>(b"nv_version\0") else {
-                    continue;
-                };
-                let list = lib.get::<NvRR>(b"nv_list\0").ok().map(|s| *s);
-                let status = lib.get::<NvRR>(b"nv_status\0").ok().map(|s| *s);
-                let seal = lib.get::<NvRR>(b"nv_seal\0").ok().map(|s| *s);
-                let unseal = lib.get::<NvUnseal>(b"nv_unseal\0").ok().map(|s| *s);
-                let add = lib.get::<NvAdd>(b"nv_add\0").ok().map(|s| *s);
-                let add_dir = lib.get::<NvAdd>(b"nv_add_dir\0").ok().map(|s| *s);
-                let remove3 =
-                    lib.get::<unsafe extern "C" fn(
-                        *const c_char,
-                        *const c_char,
-                        *const c_char,
-                    ) -> *mut c_char>(b"nv_remove\0")
-                        .ok()
-                        .map(|s| *s);
-                let mv = lib.get::<NvMv>(b"nv_mv\0").ok().map(|s| *s);
-                let scan = lib.get::<NvScan>(b"nv_scan\0").ok().map(|s| *s);
-                let who = lib.get::<NvRR>(b"nv_who\0").ok().map(|s| *s);
-                let check = lib.get::<NvRR>(b"nv_check\0").ok().map(|s| *s);
-                let doctor = lib.get::<NvRR>(b"nv_doctor\0").ok().map(|s| *s);
-                let rotate = lib.get::<NvRotate>(b"nv_rotate\0").ok().map(|s| *s);
-                let api = LibApi {
-                    free: *free,
-                    last_error: *last_error,
-                    version: *version,
-                    list,
-                    status,
-                    seal,
-                    unseal,
-                    add,
-                    add_dir,
-                    remove3,
-                    mv,
-                    scan,
-                    who,
-                    check,
-                    doctor,
-                    rotate,
-                    _lib: lib,
-                };
-                return Some(Box::leak(Box::new(api)));
-            }
+fn load_on_worker() -> Option<LibApi> {
+    for path in candidates() {
+        if !path.is_file() {
+            continue;
         }
-        None
-    })
+        let lib = match unsafe { Library::new(&path) } {
+            Ok(l) => l,
+            Err(_) => continue,
+        };
+        unsafe {
+            let Ok(free) = lib.get::<NvFreeFn>(b"nv_free\0") else {
+                continue;
+            };
+            let Ok(last_error) = lib.get::<NvLastErrorFn>(b"nv_last_error\0") else {
+                continue;
+            };
+            let Ok(version) = lib.get::<NvVersionFn>(b"nv_version\0") else {
+                continue;
+            };
+            // libnimvault is built with Nim `--app:lib --noMain`; initialize the
+            // Nim runtime once on the dedicated worker thread before any nv_* call.
+            if let Ok(nim_main) = lib.get::<NimMainFn>(b"NimMain\0") {
+                nim_main();
+            }
+            let list = lib.get::<NvRR>(b"nv_list\0").ok().map(|s| *s);
+            let status = lib.get::<NvRR>(b"nv_status\0").ok().map(|s| *s);
+            let seal = lib.get::<NvRR>(b"nv_seal\0").ok().map(|s| *s);
+            let unseal = lib.get::<NvUnseal>(b"nv_unseal\0").ok().map(|s| *s);
+            let add = lib.get::<NvAdd>(b"nv_add\0").ok().map(|s| *s);
+            let add_dir = lib.get::<NvAdd>(b"nv_add_dir\0").ok().map(|s| *s);
+            let remove3 = lib
+                .get::<unsafe extern "C" fn(
+                    *const c_char,
+                    *const c_char,
+                    *const c_char,
+                ) -> *mut c_char>(b"nv_remove\0")
+                .ok()
+                .map(|s| *s);
+            let mv = lib.get::<NvMv>(b"nv_mv\0").ok().map(|s| *s);
+            let scan = lib.get::<NvScan>(b"nv_scan\0").ok().map(|s| *s);
+            let who = lib.get::<NvRR>(b"nv_who\0").ok().map(|s| *s);
+            let check = lib.get::<NvRR>(b"nv_check\0").ok().map(|s| *s);
+            let doctor = lib.get::<NvRR>(b"nv_doctor\0").ok().map(|s| *s);
+            let rotate = lib.get::<NvRotate>(b"nv_rotate\0").ok().map(|s| *s);
+            return Some(LibApi {
+                free: *free,
+                last_error: *last_error,
+                version: *version,
+                list,
+                status,
+                seal,
+                unseal,
+                add,
+                add_dir,
+                remove3,
+                mv,
+                scan,
+                who,
+                check,
+                doctor,
+                rotate,
+                _lib: lib,
+            });
+        }
+    }
+    None
+}
+
+fn worker() -> Option<&'static WorkerHandle> {
+    WORKER
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<WorkerReq>();
+            let (init_tx, init_rx) = mpsc::sync_channel::<Option<Option<String>>>(1);
+            let spawned = std::thread::Builder::new()
+                .name("libnimvault".into())
+                .spawn(move || {
+                    let Some(api) = load_on_worker() else {
+                        let _ = init_tx.send(None);
+                        return;
+                    };
+                    let ver = unsafe {
+                        let p = (api.version)();
+                        if p.is_null() {
+                            None
+                        } else {
+                            Some(CStr::from_ptr(p).to_string_lossy().into_owned())
+                        }
+                    };
+                    let _ = init_tx.send(Some(ver));
+                    while let Ok(req) = rx.recv() {
+                        let res = dispatch(&api, &req.args, &req.workdir);
+                        let _ = req.reply.send(res);
+                    }
+                });
+            if spawned.is_err() {
+                return None;
+            }
+            let version = init_rx.recv().ok()??;
+            Some(WorkerHandle { version, tx })
+        })
+        .as_ref()
 }
 
 pub fn lib_loaded() -> bool {
-    load().is_some()
+    worker().is_some()
 }
 
 pub fn lib_version() -> Option<String> {
-    let api = load()?;
-    unsafe {
-        let p = (api.version)();
-        if p.is_null() {
-            None
-        } else {
-            Some(CStr::from_ptr(p).to_string_lossy().into_owned())
-        }
-    }
+    worker()?.version.clone()
 }
 
 fn take(api: &LibApi, ptr: *mut c_char) -> (bool, String, String) {
@@ -163,7 +204,18 @@ fn take(api: &LibApi, ptr: *mut c_char) -> (bool, String, String) {
 
 /// Map CLI-style argv (first token = op) to in-process call. None => use CLI spawn.
 pub fn try_inproc(args: &[String], workdir: &Path) -> Option<(bool, String, String)> {
-    let api = load()?;
+    let w = worker()?;
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    w.tx.send(WorkerReq {
+        args: args.to_vec(),
+        workdir: workdir.to_path_buf(),
+        reply: reply_tx,
+    })
+    .ok()?;
+    reply_rx.recv().ok().flatten()
+}
+
+fn dispatch(api: &LibApi, args: &[String], workdir: &Path) -> Option<(bool, String, String)> {
     let op = args.first()?.as_str();
     let recip = args
         .windows(2)

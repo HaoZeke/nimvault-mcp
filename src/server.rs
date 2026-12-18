@@ -129,7 +129,7 @@ impl Server {
         } else {
             to_agent(format!(
                 "{mcp}\nCLI: {cli}\n{lib}{}",
-                &crate::doctor::install_help_block()
+                crate::doctor::install_help_block()
             ))
         }
     }
@@ -158,9 +158,11 @@ impl Server {
                         parse_vault_doctor(&o.stdout, &o.stderr, o.ok),
                     )),
                     Err(e) => {
-                        let mut vault = VaultDoctor::default();
-                        vault.ok = false;
-                        vault.problems.push(e);
+                        let vault = VaultDoctor {
+                            ok: false,
+                            problems: vec![e],
+                            ..VaultDoctor::default()
+                        };
                         Json(assemble_doctor(mcp, true, vault))
                     }
                 }

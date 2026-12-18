@@ -107,7 +107,7 @@ pub fn audit(tool: &str, workdir: &Path, extra: &str) {
         chrono_lite_now(),
         tool,
         workdir.display(),
-        extra.replace('\t', " ").replace('\n', " ")
+        extra.replace(['\t', '\n'], " ")
     );
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
         let _ = f.write_all(line.as_bytes());
@@ -254,14 +254,14 @@ pub async fn run_nimvault_in(args: &[String], dir: &Path) -> Result<NimvaultOutp
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use tokio::sync::Mutex;
 
     /// Serialise env mutation across async tests in this module.
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    static ENV_LOCK: Mutex<()> = Mutex::const_new(());
 
     #[tokio::test]
     async fn help_runs_if_installed() {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = ENV_LOCK.lock().await;
         // Avoid inheriting NIMVAULT_BIN trap from a sibling test that raced before locking.
         let prev_bin = std::env::var_os("NIMVAULT_BIN");
         std::env::remove_var("NIMVAULT_BIN");
@@ -292,7 +292,7 @@ mod tests {
     /// pointing NIMVAULT_BIN at a trap that fails if the CLI is ever spawned.
     #[tokio::test]
     async fn session_mutate_uses_inproc_not_cli_spawn() {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = ENV_LOCK.lock().await;
         struct RestoreEnv {
             bin: Option<std::ffi::OsString>,
             lib: Option<std::ffi::OsString>,
@@ -413,7 +413,7 @@ mod tests {
     /// The CLI must see the resolved directory even when it is not the git toplevel.
     #[tokio::test]
     async fn spawn_pins_vault_repo_env() {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = ENV_LOCK.lock().await;
         let prev_bin = std::env::var_os("NIMVAULT_BIN");
         let scratch = std::env::temp_dir().join(format!("nv_mcp_vault_env_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&scratch);

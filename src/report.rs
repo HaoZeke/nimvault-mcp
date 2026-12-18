@@ -347,9 +347,7 @@ pub fn parse_check(stdout: &str, stderr: &str, cli_ok: bool) -> CheckReport {
         }
         problems.push(t.to_string());
     }
-    let ok = if empty && problems.is_empty() {
-        true
-    } else if consistent == Some(true) && problems.is_empty() {
+    let ok = if (empty || consistent == Some(true)) && problems.is_empty() {
         true
     } else if consistent == Some(false) || !problems.is_empty() {
         false
