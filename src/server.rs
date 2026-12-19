@@ -300,7 +300,7 @@ impl Server {
         } else {
             &[]
         };
-        let args = match command_argv("add", flags, &a.recipient, &[path.clone()]) {
+        let args = match command_argv("add", flags, &a.recipient, std::slice::from_ref(&path)) {
             Ok(v) => v,
             Err(e) => {
                 return Json(WriteReport::failure(
