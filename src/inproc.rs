@@ -4,6 +4,7 @@ use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, OnceLock};
+use std::time::Duration;
 
 use libloading::Library;
 
@@ -202,31 +203,124 @@ fn take(api: &LibApi, ptr: *mut c_char) -> (bool, String, String) {
     (true, s, String::new())
 }
 
+const INPROC_TIMEOUT: Duration = Duration::from_secs(600);
+
+struct Parsed<'a> {
+    op: &'a str,
+    recipient: &'a str,
+    force: bool,
+    rekey: bool,
+    no_gitignore: bool,
+    allow_unsigned: bool,
+    positionals: Vec<&'a str>,
+}
+
+/// Flags before `--` are options. Tokens after `--` are paths, even when they
+/// start with `-`. None means the argv is not a shape this ABI understands.
+fn parse_invocation(args: &[String]) -> Option<Parsed<'_>> {
+    let op = args.first()?.as_str();
+    let mut i = 1usize;
+    let mut ended = false;
+    let mut recipient = "";
+    let mut force = false;
+    let mut rekey = false;
+    let mut no_gitignore = false;
+    let mut allow_unsigned = false;
+    let mut positionals = Vec::new();
+    while i < args.len() {
+        let a = args[i].as_str();
+        if !ended && a == "--" {
+            ended = true;
+            i += 1;
+            continue;
+        }
+        if !ended {
+            if let Some(v) = a.strip_prefix("--recipient=") {
+                recipient = v;
+                i += 1;
+                continue;
+            }
+            if a == "--recipient" {
+                recipient = args.get(i + 1)?.as_str();
+                i += 2;
+                continue;
+            }
+            if a == "--force" {
+                force = true;
+                i += 1;
+                continue;
+            }
+            if a == "--rekey" {
+                rekey = true;
+                i += 1;
+                continue;
+            }
+            if a == "--no-gitignore" {
+                no_gitignore = true;
+                i += 1;
+                continue;
+            }
+            if a == "--allow-unsigned" {
+                allow_unsigned = true;
+                i += 1;
+                continue;
+            }
+            if a.starts_with('-') {
+                return None;
+            }
+        }
+        positionals.push(a);
+        i += 1;
+    }
+    if recipient.starts_with('-') || recipient.contains(['\n', '\r', '\0', '\t']) {
+        return None;
+    }
+    Some(Parsed {
+        op,
+        recipient,
+        force,
+        rekey,
+        no_gitignore,
+        allow_unsigned,
+        positionals,
+    })
+}
+
 /// Map CLI-style argv (first token = op) to in-process call. None => use CLI spawn.
 pub fn try_inproc(args: &[String], workdir: &Path) -> Option<(bool, String, String)> {
     let w = worker()?;
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-    w.tx.send(WorkerReq {
-        args: args.to_vec(),
-        workdir: workdir.to_path_buf(),
-        reply: reply_tx,
-    })
-    .ok()?;
-    reply_rx.recv().ok().flatten()
+    w.tx
+        .send(WorkerReq {
+            args: args.to_vec(),
+            workdir: workdir.to_path_buf(),
+            reply: reply_tx,
+        })
+        .ok()?;
+    match reply_rx.recv_timeout(INPROC_TIMEOUT) {
+        Ok(v) => v,
+        Err(mpsc::RecvTimeoutError::Timeout) => Some((
+            false,
+            String::new(),
+            format!(
+                "libnimvault timed out after {}s",
+                INPROC_TIMEOUT.as_secs()
+            ),
+        )),
+        Err(mpsc::RecvTimeoutError::Disconnected) => None,
+    }
 }
 
 fn dispatch(api: &LibApi, args: &[String], workdir: &Path) -> Option<(bool, String, String)> {
-    let op = args.first()?.as_str();
-    let recip = args
-        .windows(2)
-        .find(|w| w[0] == "--recipient")
-        .map(|w| w[1].as_str())
-        .unwrap_or("");
+    let parsed = parse_invocation(args)?;
     let repo = CString::new(workdir.to_string_lossy().as_bytes()).ok()?;
-    let rec = CString::new(recip).ok()?;
+    let rec = CString::new(parsed.recipient).ok()?;
+    let positional = |n: usize| -> Option<CString> {
+        CString::new(parsed.positionals.get(n)?.to_owned()).ok()
+    };
 
     let ptr = unsafe {
-        match op {
+        match parsed.op {
             "list" => {
                 let f = api.list?;
                 f(repo.as_ptr(), rec.as_ptr())
@@ -237,7 +331,7 @@ fn dispatch(api: &LibApi, args: &[String], workdir: &Path) -> Option<(bool, Stri
             }
             "seal" => {
                 // nv_seal has no force argument. A full reseal goes to the CLI.
-                if args.iter().any(|a| a == "--force") {
+                if parsed.force {
                     return None;
                 }
                 let f = api.seal?;
@@ -245,52 +339,35 @@ fn dispatch(api: &LibApi, args: &[String], workdir: &Path) -> Option<(bool, Stri
             }
             "unseal" => {
                 let f = api.unseal?;
-                let allow = if args.iter().any(|a| a == "--allow-unsigned") {
-                    1
-                } else {
-                    0
-                };
+                let allow: c_int = if parsed.allow_unsigned { 1 } else { 0 };
                 f(repo.as_ptr(), rec.as_ptr(), allow)
             }
             "add" => {
                 let f = api.add?;
-                let path = args.get(1)?;
-                let p = CString::new(path.as_str()).ok()?;
-                let ng = if args.iter().any(|a| a == "--no-gitignore") {
-                    1
-                } else {
-                    0
-                };
+                let p = positional(0)?;
+                let ng: c_int = if parsed.no_gitignore { 1 } else { 0 };
                 f(repo.as_ptr(), p.as_ptr(), rec.as_ptr(), ng)
             }
             "add-dir" => {
                 let f = api.add_dir?;
-                let path = args.get(1)?;
-                let p = CString::new(path.as_str()).ok()?;
-                let ng = if args.iter().any(|a| a == "--no-gitignore") {
-                    1
-                } else {
-                    0
-                };
+                let p = positional(0)?;
+                let ng: c_int = if parsed.no_gitignore { 1 } else { 0 };
                 f(repo.as_ptr(), p.as_ptr(), rec.as_ptr(), ng)
             }
             "rm" | "remove" => {
                 let f = api.remove3?;
-                let path = args.get(1)?;
-                let p = CString::new(path.as_str()).ok()?;
+                let p = positional(0)?;
                 f(repo.as_ptr(), p.as_ptr(), rec.as_ptr())
             }
             "mv" => {
                 let f = api.mv?;
-                let old = args.get(1)?;
-                let newp = args.get(2)?;
-                let o = CString::new(old.as_str()).ok()?;
-                let n = CString::new(newp.as_str()).ok()?;
-                f(repo.as_ptr(), o.as_ptr(), n.as_ptr(), rec.as_ptr())
+                let old = positional(0)?;
+                let newp = positional(1)?;
+                f(repo.as_ptr(), old.as_ptr(), newp.as_ptr(), rec.as_ptr())
             }
             "scan" => {
                 let f = api.scan?;
-                let path = args.get(1).map(|s| s.as_str()).unwrap_or("");
+                let path = parsed.positionals.first().copied().unwrap_or("");
                 let p = CString::new(path).ok()?;
                 f(repo.as_ptr(), p.as_ptr(), rec.as_ptr())
             }
@@ -308,11 +385,7 @@ fn dispatch(api: &LibApi, args: &[String], workdir: &Path) -> Option<(bool, Stri
             }
             "rotate" => {
                 let f = api.rotate?;
-                let rekey: c_int = if args.iter().any(|a| a == "--rekey") {
-                    1
-                } else {
-                    0
-                };
+                let rekey: c_int = if parsed.rekey { 1 } else { 0 };
                 f(repo.as_ptr(), rec.as_ptr(), rekey)
             }
             _ => return None,
@@ -325,6 +398,35 @@ fn dispatch(api: &LibApi, args: &[String], workdir: &Path) -> Option<(bool, Stri
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn dash_path_after_end_of_options_stays_positional() {
+        let args = vec![
+            "add".into(),
+            "--recipient=ABCD".into(),
+            "--no-gitignore".into(),
+            "--".into(),
+            "--public-only".into(),
+        ];
+        let p = parse_invocation(&args).expect("parse");
+        assert_eq!(p.op, "add");
+        assert_eq!(p.recipient, "ABCD");
+        assert!(p.no_gitignore);
+        assert_eq!(p.positionals, vec!["--public-only"]);
+        assert!(parse_invocation(&["add".into(), "--not-a-real-flag".into()]).is_none());
+        assert!(
+            parse_invocation(&["unseal".into(), "--recipient=--allow-unsigned".into()]).is_none()
+        );
+        let legacy_args = vec![
+            "add".into(),
+            "/tmp/secret.txt".into(),
+            "--no-gitignore".into(),
+        ];
+        let legacy = parse_invocation(&legacy_args).expect("legacy argv");
+        assert_eq!(legacy.positionals, vec!["/tmp/secret.txt"]);
+        assert!(legacy.no_gitignore);
+        assert_eq!(legacy.recipient, "");
+    }
 
     #[test]
     fn try_inproc_unknown_op_is_none_or_err() {

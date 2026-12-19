@@ -5,7 +5,7 @@
 use schemars::JsonSchema;
 use serde::Serialize;
 
-use crate::policy::agent_view;
+use crate::policy::{agent_view, redact_embedded_secret};
 
 fn redact(s: &str) -> String {
     let t = agent_view(s);
@@ -15,6 +15,14 @@ fn redact(s: &str) -> String {
     } else {
         t.to_string()
     }
+}
+
+fn scrub_line(s: &str) -> String {
+    agent_view(s).trim_end().to_string()
+}
+
+fn scrub_token(s: &str) -> String {
+    redact_embedded_secret(s)
 }
 
 pub fn strip_ansi(s: &str) -> String {
@@ -271,8 +279,9 @@ pub fn parse_who(stdout: &str, stderr: &str, cli_ok: bool) -> WhoReport {
         }
         let recipients = recips
             .split(',')
-            .map(|s| s.trim().to_string())
+            .map(|s| s.trim())
             .filter(|s| !s.is_empty())
+            .map(scrub_token)
             .collect();
         entries.push(WhoEntry {
             path: path.to_string(),
@@ -342,10 +351,13 @@ pub fn parse_check(stdout: &str, stderr: &str, cli_ok: bool) -> CheckReport {
         if let Some((n, good)) = check_summary(t) {
             checked = n;
             consistent = Some(good);
-            summary = Some(t.to_string());
+            summary = Some(scrub_line(t));
             continue;
         }
-        problems.push(t.to_string());
+        let cleaned = scrub_line(t);
+        if !cleaned.is_empty() {
+            problems.push(cleaned);
+        }
     }
     let ok = if (empty || consistent == Some(true)) && problems.is_empty() {
         true
@@ -401,27 +413,31 @@ pub fn parse_vault_doctor(stdout: &str, stderr: &str, cli_ok: bool) -> VaultDoct
             if !line.starts_with([' ', '\t']) && t.contains(':') {
                 in_problems = false;
             } else {
-                problems.push(t.to_string());
+                let cleaned = scrub_line(t);
+                if !cleaned.is_empty() {
+                    problems.push(cleaned);
+                }
                 continue;
             }
         }
     }
     if problems.is_empty() && !cli_ok {
-        let t = text.trim();
+        let t = scrub_line(text.trim());
         if !t.is_empty() {
-            problems.push(t.to_string());
+            problems.push(t);
         }
     }
     let ok = cli_ok && problems.is_empty();
+    let field_scrub = |key: &str| field(&text, key).map(|v| redact_embedded_secret(&v));
     VaultDoctor {
         ok,
-        vault: field(&text, "vault"),
-        backend: field(&text, "backend"),
-        recipient: field(&text, "recipient"),
-        gpg: field(&text, "gpg"),
-        age: field(&text, "age"),
-        manifest: field(&text, "manifest"),
-        check: field(&text, "check"),
+        vault: field_scrub("vault"),
+        backend: field_scrub("backend"),
+        recipient: field_scrub("recipient"),
+        gpg: field_scrub("gpg"),
+        age: field_scrub("age"),
+        manifest: field_scrub("manifest"),
+        check: field_scrub("check"),
         problems,
     }
 }
@@ -548,5 +564,28 @@ check:     1 entries consistent
         let s = serde_json::to_string(&ok).unwrap();
         assert!(!s.contains("error"));
         assert!(s.contains("\"force\":false"));
+    }
+
+    #[test]
+    fn check_and_doctor_drop_passphrase_lines() {
+        let secret = "hunter2hunter2";
+        let check = parse_check("", &format!("passphrase={secret}\n"), false);
+        let blob = serde_json::to_string(&check).unwrap();
+        assert!(!blob.contains(secret), "{blob}");
+        assert!(!check.ok);
+
+        let doctor = parse_vault_doctor(&format!("passphrase={secret}\n"), "", false);
+        let blob = serde_json::to_string(&doctor).unwrap();
+        assert!(!blob.contains(secret), "{blob}");
+        assert!(!doctor.ok);
+
+        let who_secret = "sk-abcdefghijklmnopqrstuvwxyz012345";
+        let who = parse_who(&format!("secrets/a.txt\tABCD,{who_secret}\n"), "", true);
+        let blob = serde_json::to_string(&who).unwrap();
+        assert!(!blob.contains(who_secret), "{blob}");
+        assert!(who.entries[0].recipients.iter().any(|r| r == "ABCD"));
+        let email = "nimvault-mcp-test@example.invalid";
+        let who = parse_who(&format!("secrets/a.txt\t{email}\n"), "", true);
+        assert_eq!(who.entries[0].recipients, vec![email.to_string()]);
     }
 }

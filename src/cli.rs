@@ -6,12 +6,14 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use tokio::process::Command;
+use tokio::io::AsyncReadExt;
+use tokio::process::{Child, Command};
 use tokio::time::timeout;
 
 use crate::constants::{audit_log_path, default_repo_env, nimvault_bin_env};
 
 const DEFAULT_TIMEOUT_SECS: u64 = 600;
+const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct NimvaultOutput {
@@ -124,8 +126,192 @@ fn chrono_lite_now() -> String {
     format!("{secs}")
 }
 
-fn canonical_dir(dir: &Path) -> PathBuf {
-    dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf())
+fn canonical_dir(dir: &Path) -> Result<PathBuf, String> {
+    dir.canonicalize()
+        .map_err(|e| format!("repo path: {e}"))
+}
+
+fn audit_summary(args: &[String]) -> String {
+    args.iter()
+        .map(|a| {
+            if a.starts_with("--recipient=") {
+                "--recipient=<set>".to_string()
+            } else {
+                a.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn scrub_child_env(cmd: &mut Command) {
+    // The MCP process may have been started under a preload or proxychains.
+    // nimvault, gpg, and age must not inherit that.
+    for key in ["LD_PRELOAD", "LD_AUDIT", "DYLD_INSERT_LIBRARIES"] {
+        cmd.env_remove(key);
+    }
+    let proxied: Vec<String> = std::env::vars()
+        .filter_map(|(k, _)| k.starts_with("PROXYCHAINS_").then_some(k))
+        .collect();
+    for key in proxied {
+        cmd.env_remove(key);
+    }
+}
+
+fn prepare_cmd(cmd: &mut Command) {
+    cmd.kill_on_drop(true);
+    #[cfg(unix)]
+    {
+        // New group so a timeout can signal gpg/age children, not only nimvault.
+        cmd.process_group(0);
+    }
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.env("NIMVAULT_NONINTERACTIVE", "1");
+    scrub_child_env(cmd);
+}
+
+#[cfg(unix)]
+fn signal_group(pid: u32) {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let _ = unsafe { kill(-(pid as i32), 9) };
+}
+
+struct GroupKill {
+    pid: Option<u32>,
+}
+
+impl Drop for GroupKill {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid.take() {
+            #[cfg(unix)]
+            signal_group(pid);
+            #[cfg(not(unix))]
+            let _ = pid;
+        }
+    }
+}
+
+async fn reap(child: &mut Child, killer: &mut GroupKill) {
+    if let Some(pid) = killer.pid.take() {
+        #[cfg(unix)]
+        signal_group(pid);
+        #[cfg(not(unix))]
+        let _ = pid;
+    }
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+}
+
+async fn read_capped<R>(mut reader: R, cap: usize) -> std::io::Result<(Vec<u8>, bool)>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 8192];
+    loop {
+        if buf.len() >= cap {
+            return Ok((buf, true));
+        }
+        let n = reader.read(&mut tmp).await?;
+        if n == 0 {
+            return Ok((buf, false));
+        }
+        let room = cap - buf.len();
+        if n > room {
+            buf.extend_from_slice(&tmp[..room]);
+            return Ok((buf, true));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+}
+
+async fn collect_child(mut child: Child, limit: Duration) -> Result<NimvaultOutput, String> {
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "stdout pipe missing".to_string())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "stderr pipe missing".to_string())?;
+    let mut killer = GroupKill { pid: child.id() };
+    let read_out = read_capped(stdout, MAX_CAPTURE_BYTES);
+    let read_err = read_capped(stderr, MAX_CAPTURE_BYTES);
+    tokio::pin!(read_out);
+    tokio::pin!(read_err);
+    let mut out_buf: Option<Vec<u8>> = None;
+    let mut err_buf: Option<Vec<u8>> = None;
+    let mut read_err_msg: Option<String> = None;
+    let mut truncated = false;
+    let joined = timeout(limit, async {
+        loop {
+            tokio::select! {
+                biased;
+                r = &mut read_out, if out_buf.is_none() && !truncated => {
+                    match r {
+                        Ok((_buf, true)) => truncated = true,
+                        Ok((buf, false)) => out_buf = Some(buf),
+                        Err(e) => read_err_msg = Some(format!("nimvault read failed: {e}")),
+                    }
+                }
+                r = &mut read_err, if err_buf.is_none() && !truncated => {
+                    match r {
+                        Ok((_buf, true)) => truncated = true,
+                        Ok((buf, false)) => err_buf = Some(buf),
+                        Err(e) => read_err_msg = Some(format!("nimvault read failed: {e}")),
+                    }
+                }
+            }
+            if truncated || read_err_msg.is_some() || (out_buf.is_some() && err_buf.is_some()) {
+                break;
+            }
+        }
+    })
+    .await;
+    if joined.is_err() {
+        reap(&mut child, &mut killer).await;
+        return Err(format!(
+            "nimvault timed out after {}s and was killed",
+            limit.as_secs()
+        ));
+    }
+    if truncated || read_err_msg.is_some() {
+        reap(&mut child, &mut killer).await;
+        // Drop captured bytes. A killed child must not echo them back.
+        drop(out_buf);
+        drop(err_buf);
+        if truncated {
+            return Err(format!(
+                "nimvault output exceeded {MAX_CAPTURE_BYTES} bytes and was killed"
+            ));
+        }
+        return Err(read_err_msg.unwrap_or_else(|| "nimvault read failed".into()));
+    }
+    let out = out_buf.unwrap_or_default();
+    let err = err_buf.unwrap_or_default();
+    let status = match timeout(Duration::from_secs(5), child.wait()).await {
+        Ok(Ok(status)) => status,
+        Ok(Err(e)) => {
+            reap(&mut child, &mut killer).await;
+            return Err(format!("nimvault wait failed: {e}"));
+        }
+        Err(_) => {
+            reap(&mut child, &mut killer).await;
+            return Err("nimvault timed out after closing pipes and was killed".into());
+        }
+    };
+    killer.pid = None;
+    Ok(NimvaultOutput {
+        ok: status.success(),
+        code: status.code(),
+        stdout: String::from_utf8_lossy(&out).into_owned(),
+        stderr: String::from_utf8_lossy(&err).into_owned(),
+    })
 }
 
 #[allow(dead_code)] // public helper for callers that skip sticky session
@@ -133,9 +319,9 @@ pub async fn run_nimvault(
     args: &[String],
     repo_path: &Option<String>,
 ) -> Result<NimvaultOutput, String> {
-    let workdir = canonical_dir(&resolve_workdir(repo_path)?);
+    let workdir = canonical_dir(&resolve_workdir(repo_path)?)?;
     let tool = args.first().map(|s| s.as_str()).unwrap_or("?");
-    audit(tool, &workdir, &args.join(" "));
+    audit(tool, &workdir, &audit_summary(args));
     run_nimvault_in(args, &workdir).await
 }
 
@@ -146,12 +332,20 @@ pub async fn run_nimvault_session(
     repo_path: &Option<String>,
 ) -> Result<NimvaultOutput, String> {
     let effective = session.prefer_repo_arg(repo_path);
-    let workdir = canonical_dir(&resolve_workdir(&effective)?);
+    let workdir = canonical_dir(&resolve_workdir(&effective)?)?;
     session.remember_root(workdir.clone());
     let tool = args.first().map(|s| s.as_str()).unwrap_or("?");
-    audit(tool, &workdir, &args.join(" "));
+    audit(tool, &workdir, &audit_summary(args));
     // Prefer libnimvault for any op that has a symbol; CLI only if None / load miss.
-    if let Some((ok, stdout, stderr)) = crate::inproc::try_inproc(args, &workdir) {
+    // The wait runs off the async worker so a hung gpg call cannot stall the runtime.
+    let args_owned = args.to_vec();
+    let workdir_owned = workdir.clone();
+    let inproc = tokio::task::spawn_blocking(move || {
+        crate::inproc::try_inproc(&args_owned, &workdir_owned)
+    })
+    .await
+    .map_err(|e| format!("inproc task failed: {e}"))?;
+    if let Some((ok, stdout, stderr)) = inproc {
         return Ok(NimvaultOutput {
             ok,
             code: Some(if ok { 0 } else { 1 }),
@@ -167,23 +361,11 @@ pub async fn probe_cli(args: &[String]) -> Result<NimvaultOutput, String> {
     let bin = resolve_bin()?;
     let mut cmd = Command::new(&bin);
     cmd.args(args);
-    cmd.stdin(Stdio::null());
-    cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
-    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    prepare_cmd(&mut cmd);
     let child = cmd
         .spawn()
         .map_err(|e| format!("failed to spawn {}: {e}", bin.display()))?;
-    let out = timeout(Duration::from_secs(30), child.wait_with_output())
-        .await
-        .map_err(|_| "nimvault probe timed out".to_string())?
-        .map_err(|e| format!("nimvault wait failed: {e}"))?;
-    Ok(NimvaultOutput {
-        ok: out.status.success(),
-        code: out.status.code(),
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-    })
+    collect_child(child, Duration::from_secs(30)).await
 }
 
 /// Human-readable CLI identity for doctor / version tools.
@@ -213,18 +395,23 @@ pub async fn cli_identity() -> (bool, String) {
 }
 
 pub async fn run_nimvault_in(args: &[String], dir: &Path) -> Result<NimvaultOutput, String> {
+    run_nimvault_in_timeout(args, dir, Duration::from_secs(DEFAULT_TIMEOUT_SECS)).await
+}
+
+async fn run_nimvault_in_timeout(
+    args: &[String],
+    dir: &Path,
+    limit: Duration,
+) -> Result<NimvaultOutput, String> {
     let bin = resolve_bin()?;
     // nimvault resolves the vault from --vault, then NIMVAULT_VAULT_REPO,
     // then `git rev-parse`. A directory that holds `.vault/` but is not the
     // git toplevel would otherwise be ignored. Pin the directory already resolved.
-    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let dir = canonical_dir(dir)?;
     let mut cmd = Command::new(&bin);
     cmd.args(args);
     cmd.current_dir(&dir);
-    cmd.stdin(Stdio::null());
-    cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
-    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    prepare_cmd(&mut cmd);
     let op = args.first().map(String::as_str).unwrap_or("");
     if !matches!(
         op,
@@ -236,19 +423,7 @@ pub async fn run_nimvault_in(args: &[String], dir: &Path) -> Result<NimvaultOutp
     let child = cmd
         .spawn()
         .map_err(|e| format!("failed to spawn {}: {e}", bin.display()))?;
-    let out = timeout(Duration::from_secs(DEFAULT_TIMEOUT_SECS), child.wait_with_output())
-        .await
-        .map_err(|_| {
-            format!("nimvault timed out after {DEFAULT_TIMEOUT_SECS}s (GPG may be waiting for a passphrase)")
-        })?
-        .map_err(|e| format!("nimvault wait failed: {e}"))?;
-
-    Ok(NimvaultOutput {
-        ok: out.status.success(),
-        code: out.status.code(),
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-    })
+    collect_child(child, limit).await
 }
 
 #[cfg(test)]
@@ -444,6 +619,193 @@ mod tests {
         let expect = scratch.canonicalize().unwrap();
         assert_eq!(Path::new(got), expect, "stdout={}", o.stdout);
         assert!(o.ok, "stderr={}", o.stderr);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    fn chmod_exec(path: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(path, perms).unwrap();
+        }
+        #[cfg(not(unix))]
+        let _ = path;
+    }
+
+    struct EnvRestore {
+        keys: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl EnvRestore {
+        fn capture(keys: &[&'static str]) -> Self {
+            Self {
+                keys: keys.iter().map(|k| (*k, std::env::var_os(k))).collect(),
+            }
+        }
+    }
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            for (k, v) in &self.keys {
+                match v {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn child_drops_preload_and_keeps_dash_args() {
+        let _g = ENV_LOCK.lock().await;
+        let _env = EnvRestore::capture(&[
+            "NIMVAULT_BIN",
+            "LD_PRELOAD",
+            "LD_AUDIT",
+            "DYLD_INSERT_LIBRARIES",
+            "PROXYCHAINS_CONF_FILE",
+        ]);
+        let scratch = std::env::temp_dir().join(format!("nv_mcp_scrub_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(scratch.join(".vault")).unwrap();
+        let script = scratch.join("nv.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n\
+printf 'PRE=%s\\n' \"${LD_PRELOAD-}\"\n\
+printf 'AUD=%s\\n' \"${LD_AUDIT-}\"\n\
+printf 'DY=%s\\n' \"${DYLD_INSERT_LIBRARIES-}\"\n\
+printf 'PX=%s\\n' \"${PROXYCHAINS_CONF_FILE-}\"\n\
+printf 'NI=%s\\n' \"${NIMVAULT_NONINTERACTIVE-}\"\n\
+printf 'ARGS\\n'\n\
+for a in \"$@\"; do printf '%s\\n' \"$a\"; done\n",
+        )
+        .unwrap();
+        chmod_exec(&script);
+        std::env::set_var("NIMVAULT_BIN", &script);
+        std::env::set_var("LD_PRELOAD", "libevil.so");
+        std::env::set_var("LD_AUDIT", "libaudit.so");
+        std::env::set_var("DYLD_INSERT_LIBRARIES", "libevil.dylib");
+        std::env::set_var("PROXYCHAINS_CONF_FILE", "/tmp/proxychains.conf");
+        let o = run_nimvault_in(
+            &[
+                "add".into(),
+                "--no-gitignore".into(),
+                "--".into(),
+                "--public-only".into(),
+            ],
+            &scratch,
+        )
+        .await
+        .expect("stub");
+        let text = format!("{}{}", o.stdout, o.stderr);
+        assert!(text.contains("PRE=\n"), "{text}");
+        assert!(text.contains("AUD=\n"), "{text}");
+        assert!(text.contains("DY=\n"), "{text}");
+        assert!(text.contains("PX=\n"), "{text}");
+        assert!(text.contains("NI=1\n"), "{text}");
+        assert!(text.contains("--public-only\n"), "{text}");
+        assert!(!text.contains("libevil"), "{text}");
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[tokio::test]
+    async fn child_timeout_kills_process() {
+        let _g = ENV_LOCK.lock().await;
+        let _env = EnvRestore::capture(&["NIMVAULT_BIN"]);
+        let scratch = std::env::temp_dir().join(format!("nv_mcp_kill_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(scratch.join(".vault")).unwrap();
+        let pidfile = scratch.join("pid");
+        let script = scratch.join("nv.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"$1\"\nexec sleep 30\n",
+        )
+        .unwrap();
+        chmod_exec(&script);
+        std::env::set_var("NIMVAULT_BIN", &script);
+        let started = std::time::Instant::now();
+        let err = run_nimvault_in_timeout(
+            &[pidfile.to_string_lossy().into_owned()],
+            &scratch,
+            Duration::from_secs(1),
+        )
+        .await
+        .expect_err("sleep must time out");
+        assert!(err.contains("timed out"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(8), "hung");
+        let pid = std::fs::read_to_string(&pidfile).expect("pidfile");
+        let mut dead = false;
+        for _ in 0..20 {
+            let status = std::process::Command::new("kill")
+                .args(["-0", pid.trim()])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            dead = status.map(|s| !s.success()).unwrap_or(true);
+            if dead {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(dead, "pid {pid} still alive");
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[tokio::test]
+    async fn child_output_cap_kills_process() {
+        let _g = ENV_LOCK.lock().await;
+        let _env = EnvRestore::capture(&["NIMVAULT_BIN"]);
+        let scratch = std::env::temp_dir().join(format!("nv_mcp_cap_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(scratch.join(".vault")).unwrap();
+        let script = scratch.join("nv.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nexec python3 -c 'import sys,time; sys.stdout.write(\"A\"*2000000); sys.stdout.flush(); time.sleep(60)'\n",
+        )
+        .unwrap();
+        chmod_exec(&script);
+        std::env::set_var("NIMVAULT_BIN", &script);
+        let started = std::time::Instant::now();
+        let err = run_nimvault_in(&["status".into()], &scratch)
+            .await
+            .expect_err("oversized output");
+        assert!(err.contains("exceeded"), "{err}");
+        assert!(!err.contains("AAAA"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(10), "hung");
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[tokio::test]
+    async fn audit_hides_recipient_value() {
+        let _g = ENV_LOCK.lock().await;
+        let _env = EnvRestore::capture(&["NIMVAULT_BIN", "NIMVAULT_MCP_AUDIT_LOG"]);
+        let scratch = std::env::temp_dir().join(format!("nv_mcp_audit_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(scratch.join(".vault")).unwrap();
+        let script = scratch.join("nv.sh");
+        std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+        chmod_exec(&script);
+        let log = scratch.join("audit.log");
+        std::env::set_var("NIMVAULT_BIN", &script);
+        std::env::set_var("NIMVAULT_MCP_AUDIT_LOG", &log);
+        let session = crate::session::Session::new();
+        let repo = Some(scratch.to_string_lossy().into_owned());
+        let secret = "recipient-should-not-leak";
+        run_nimvault_session(
+            &session,
+            &["status".into(), format!("--recipient={secret}")],
+            &repo,
+        )
+        .await
+        .expect("stub");
+        let body = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(body.contains("--recipient=<set>"), "{body}");
+        assert!(!body.contains(secret), "{body}");
         let _ = std::fs::remove_dir_all(&scratch);
     }
 }

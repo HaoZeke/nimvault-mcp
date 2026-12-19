@@ -12,7 +12,8 @@ use rmcp::{
 use crate::cli::{resolve_workdir, run_nimvault_session};
 use crate::doctor::server_instructions;
 use crate::policy::{
-    agent_view, enrich_error as err_help, ensure_mutate, push_recipient, require_path_arg, trunc,
+    agent_view, command_argv, enrich_error as err_help, ensure_mutate, path_under_root,
+    require_path_arg, trunc,
 };
 use crate::report::{
     assemble_doctor, parse_check, parse_status, parse_vault_doctor, parse_who, CheckReport,
@@ -44,6 +45,19 @@ async fn mcp_readiness() -> McpReadiness {
 
 fn repo_string(path: &std::path::Path) -> String {
     path.display().to_string()
+}
+
+fn confine_path(
+    session: &crate::session::Session,
+    repo_path: &Option<String>,
+    path: &str,
+) -> Result<String, String> {
+    let effective = session.prefer_repo_arg(repo_path);
+    let root = resolve_workdir(&effective)?;
+    let abs = path_under_root(&root, path)?;
+    abs.to_str()
+        .map(|s| s.to_string())
+        .ok_or_else(|| "path is not valid unicode".to_string())
 }
 
 async fn run_write(
@@ -241,33 +255,18 @@ impl Server {
         annotations(title = "nimvault scan", read_only_hint = true, idempotent_hint = true)
     )]
     async fn nimvault_scan(&self, Parameters(a): Parameters<ScanArgs>) -> String {
-        let mut args = vec!["scan".into()];
-        if let Some(p) = a.path.filter(|s| !s.is_empty()) {
-            match resolve_workdir(&a.repo_path) {
-                Ok(root) => {
-                    let cand = std::path::Path::new(&p);
-                    let joined = if cand.is_absolute() {
-                        cand.to_path_buf()
-                    } else {
-                        root.join(cand)
-                    };
-                    let inside = joined
-                        .canonicalize()
-                        .ok()
-                        .zip(root.canonicalize().ok())
-                        .map(|(c, r)| c.starts_with(r))
-                        .unwrap_or(false);
-                    if !inside {
-                        return to_agent(format!(
-                            "path must stay under repo_path ({})",
-                            root.display()
-                        ));
-                    }
-                    args.push(joined.to_string_lossy().into_owned());
-                }
+        let positionals = if let Some(p) = a.path.filter(|s| !s.is_empty()) {
+            match confine_path(&self.session, &a.repo_path, &p) {
+                Ok(path) => vec![path],
                 Err(e) => return err_help(&e),
             }
-        }
+        } else {
+            Vec::new()
+        };
+        let args = match command_argv("scan", &[], &None, &positionals) {
+            Ok(v) => v,
+            Err(e) => return err_help(&e),
+        };
         match run_nimvault_session(&self.session, &args, &a.repo_path).await {
             Ok(o) => to_agent(trunc(&o.display(), 48_000)),
             Err(e) => err_help(e.as_str()),
@@ -290,11 +289,30 @@ impl Server {
                 return Json(WriteReport::failure("add", "", None, None, None, &e));
             }
         };
-        let mut args = vec!["add".into(), path.clone()];
-        push_recipient(&mut args, &a.recipient);
-        if a.no_gitignore.unwrap_or(false) {
-            args.push("--no-gitignore".into());
-        }
+        let path = match confine_path(&self.session, &a.repo_path, &path) {
+            Ok(p) => p,
+            Err(e) => {
+                return Json(WriteReport::failure("add", "", Some(path), None, None, &e));
+            }
+        };
+        let flags: &[&str] = if a.no_gitignore.unwrap_or(false) {
+            &["--no-gitignore"]
+        } else {
+            &[]
+        };
+        let args = match command_argv("add", flags, &a.recipient, &[path.clone()]) {
+            Ok(v) => v,
+            Err(e) => {
+                return Json(WriteReport::failure(
+                    "add",
+                    "",
+                    Some(path),
+                    None,
+                    None,
+                    &e,
+                ));
+            }
+        };
         run_write(
             &self.session,
             "add",
@@ -324,11 +342,19 @@ impl Server {
             Ok(p) => p,
             Err(e) => return err_help(&e),
         };
-        let mut args = vec!["add-dir".into(), path];
-        push_recipient(&mut args, &a.recipient);
-        if a.no_gitignore.unwrap_or(false) {
-            args.push("--no-gitignore".into());
-        }
+        let path = match confine_path(&self.session, &a.repo_path, &path) {
+            Ok(p) => p,
+            Err(e) => return to_agent(e),
+        };
+        let flags: &[&str] = if a.no_gitignore.unwrap_or(false) {
+            &["--no-gitignore"]
+        } else {
+            &[]
+        };
+        let args = match command_argv("add-dir", flags, &a.recipient, &[path]) {
+            Ok(v) => v,
+            Err(e) => return err_help(&e),
+        };
         match run_nimvault_session(&self.session, &args, &a.repo_path).await {
             Ok(o) if o.ok => to_agent(o.display()),
             Ok(o) => to_agent(format!("FAILED\n{}", o.display())),
@@ -349,8 +375,18 @@ impl Server {
         if let Err(m) = ensure_mutate() {
             return to_agent(m);
         }
-        let mut args = vec!["remove".into(), a.path.clone()];
-        push_recipient(&mut args, &a.recipient);
+        let path = match require_path_arg(&a.path) {
+            Ok(p) => p,
+            Err(e) => return err_help(&e),
+        };
+        let path = match confine_path(&self.session, &a.repo_path, &path) {
+            Ok(p) => p,
+            Err(e) => return to_agent(e),
+        };
+        let args = match command_argv("remove", &[], &a.recipient, &[path]) {
+            Ok(v) => v,
+            Err(e) => return err_help(&e),
+        };
         match run_nimvault_session(&self.session, &args, &a.repo_path).await {
             Ok(o) if o.ok => to_agent(o.display()),
             Ok(o) => to_agent(format!("FAILED\n{}", o.display())),
@@ -368,11 +404,20 @@ impl Server {
         )
     )]
     async fn nimvault_seal(&self, Parameters(a): Parameters<SealArgs>) -> Json<WriteReport> {
-        let mut args = vec!["seal".into()];
-        if a.force {
-            args.push("--force".into());
-        }
-        push_recipient(&mut args, &a.recipient);
+        let flags: &[&str] = if a.force { &["--force"] } else { &[] };
+        let args = match command_argv("seal", flags, &a.recipient, &[]) {
+            Ok(v) => v,
+            Err(e) => {
+                return Json(WriteReport::failure(
+                    "seal",
+                    "",
+                    None,
+                    Some(a.force),
+                    None,
+                    &e,
+                ));
+            }
+        };
         run_write(
             &self.session,
             "seal",
@@ -395,11 +440,20 @@ impl Server {
         )
     )]
     async fn nimvault_rotate(&self, Parameters(a): Parameters<RotateArgs>) -> Json<WriteReport> {
-        let mut args = vec!["rotate".into()];
-        if a.rekey {
-            args.push("--rekey".into());
-        }
-        push_recipient(&mut args, &a.recipient);
+        let flags: &[&str] = if a.rekey { &["--rekey"] } else { &[] };
+        let args = match command_argv("rotate", flags, &a.recipient, &[]) {
+            Ok(v) => v,
+            Err(e) => {
+                return Json(WriteReport::failure(
+                    "rotate",
+                    "",
+                    None,
+                    None,
+                    Some(a.rekey),
+                    &e,
+                ));
+            }
+        };
         run_write(
             &self.session,
             "rotate",
@@ -425,11 +479,15 @@ impl Server {
         if let Err(m) = ensure_mutate() {
             return to_agent(m);
         }
-        let mut args = vec!["unseal".into()];
-        if a.allow_unsigned.unwrap_or(false) {
-            args.push("--allow-unsigned".into());
-        }
-        push_recipient(&mut args, &a.recipient);
+        let flags: &[&str] = if a.allow_unsigned.unwrap_or(false) {
+            &["--allow-unsigned"]
+        } else {
+            &[]
+        };
+        let args = match command_argv("unseal", flags, &a.recipient, &[]) {
+            Ok(v) => v,
+            Err(e) => return err_help(&e),
+        };
         match run_nimvault_session(&self.session, &args, &a.repo_path).await {
             Ok(o) if o.ok => to_agent(trunc(&o.display(), 32_000)),
             Ok(o) => to_agent(format!("FAILED\n{}", trunc(&o.display(), 8_000))),
@@ -450,8 +508,26 @@ impl Server {
         if let Err(m) = ensure_mutate() {
             return to_agent(m);
         }
-        let mut args = vec!["mv".into(), a.old_path.clone(), a.new_path.clone()];
-        push_recipient(&mut args, &a.recipient);
+        let old_path = match require_path_arg(&a.old_path) {
+            Ok(p) => p,
+            Err(e) => return err_help(&e),
+        };
+        let new_path = match require_path_arg(&a.new_path) {
+            Ok(p) => p,
+            Err(e) => return err_help(&e),
+        };
+        let old_path = match confine_path(&self.session, &a.repo_path, &old_path) {
+            Ok(p) => p,
+            Err(e) => return to_agent(e),
+        };
+        let new_path = match confine_path(&self.session, &a.repo_path, &new_path) {
+            Ok(p) => p,
+            Err(e) => return to_agent(e),
+        };
+        let args = match command_argv("mv", &[], &a.recipient, &[old_path, new_path]) {
+            Ok(v) => v,
+            Err(e) => return err_help(&e),
+        };
         match run_nimvault_session(&self.session, &args, &a.repo_path).await {
             Ok(o) if o.ok => to_agent(o.display()),
             Ok(o) => to_agent(format!("FAILED\n{}", o.display())),

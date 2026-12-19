@@ -4,6 +4,7 @@
 //! add-mcp rewrites client files, so it runs only with `--add-mcp` and only
 //! when the nimvault entry is not already there.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::constants::VERSION;
@@ -120,7 +121,7 @@ fn apply_claude(path: &Path, command: &str) -> std::io::Result<bool> {
     let mut body = serde_json::to_string_pretty(&root)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     body.push('\n');
-    std::fs::write(path, body)?;
+    write_private_atomic(path, &body)?;
     Ok(true)
 }
 
@@ -155,8 +156,63 @@ fn apply_toml(path: &Path, command: &str) -> std::io::Result<bool> {
         out.push_str(&block);
         out
     };
-    std::fs::write(path, body)?;
+    write_private_atomic(path, &body)?;
     Ok(true)
+}
+
+fn write_private_atomic(path: &Path, body: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("config"));
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    name.push(format!(".{}.{nonce}.tmp", std::process::id()));
+    let tmp = parent.join(name);
+    let opened = (|| {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(body.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = opened {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            if let Err(rm) = std::fs::remove_file(path) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(rm);
+            }
+            if let Err(again) = std::fs::rename(&tmp, path) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(again);
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
+    Ok(())
 }
 
 fn apply_client(home: &Path, client: Client, command: &str) -> std::io::Result<bool> {
@@ -434,6 +490,21 @@ mod tests {
         let before = std::fs::read(&path).unwrap();
         assert!(!apply_client(&home, Client::Claude, "nimvault-mcp").unwrap());
         assert_eq!(before, std::fs::read(&path).unwrap());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_client_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = temp_home("mode");
+        assert!(apply_client(&home, Client::Claude, "nimvault-mcp").unwrap());
+        let mode = std::fs::metadata(home.join(".claude.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "{mode:o}");
         let _ = std::fs::remove_dir_all(&home);
     }
 
