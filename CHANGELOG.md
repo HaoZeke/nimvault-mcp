@@ -1,4 +1,9 @@
 # Changelog
+## 0.3.9
+
+- Block CLI flag injection, confine vault paths, bound and reap child processes, and harden atomic writes
+- Harden CI workflow permissions, version validation, publish flags, and Ubuntu 26.04 package setup
+
 ## 0.3.8
 
 - status, who, check, and doctor return JSON

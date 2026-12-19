@@ -1,6 +1,6 @@
 [package]
 name = "nimvault-mcp"
-version = "0.3.8"
+version = "0.3.9"
 edition = "2021"
 license = "MIT"
 description = "MCP server for nimvault (GPG opaque-blob vault: status, who, check, doctor, add, seal, rotate)"
