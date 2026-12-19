@@ -16,8 +16,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - name: Install nimvault CLI
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libpcre3
           curl -fsSL -o /tmp/nim.tar.xz https://nim-lang.org/download/nim-2.2.4-linux_x64.tar.xz
           mkdir -p /opt/nim
           tar -C /opt/nim -xJf /tmp/nim.tar.xz
