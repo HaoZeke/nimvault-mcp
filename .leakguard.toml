@@ -1,6 +1,0 @@
-# This crate is the MCP server for nimvault, so its own name, env vars,
-# and plugin manifest keywords appear throughout its source and docs.
-allow = [
-    "nimvault",
-    "chezmoi",
-]
