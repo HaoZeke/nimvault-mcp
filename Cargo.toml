@@ -11,7 +11,7 @@ keywords = ["mcp", "nimvault", "gpg", "secrets", "vault"]
 categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
-rmcp = { version = "1.8", features = ["server", "transport-io", "transport-async-rw", "macros"] }
+rmcp = { version = "3.9", features = ["server", "transport-io", "transport-async-rw", "macros"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 schemars = "1.0"
